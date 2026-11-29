@@ -399,10 +399,15 @@ test("static check: ui/src/main.ts never infers a churn or coin action from chur
 
   // Functions allowed to read churn_phase / churnPhaseActive for status copy,
   // pills, sort order, banners, or card tone — never for action buttons.
+  // The three job helpers track a self-spend whose coin is not in the unspent
+  // list. Buttons still come from churn_actions.
   const allowedChurnPhaseFunctions = new Set([
     "stampChurnStarting",
     "churnCoverLine",
     "activeChurnCoin",
+    "unmatchedActiveChurn",
+    "coinFromChurnStatus",
+    "noteChurnFinished",
     "churnCompanySentence",
     "churnRowMain",
     "churnVisibleError",

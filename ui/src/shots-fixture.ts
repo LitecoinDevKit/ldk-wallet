@@ -669,6 +669,7 @@ const COMMANDS: Record<string, (args?: Args) => unknown> = {
   litvm_history: () => litvmHistory(),
   list_unspent: () => publicCoins(),
   list_mweb_unspent: () => privateCoins(),
+  churn_status: () => null,
   preview_churn: (args) => ({
     input_sats: S.p75,
     hop_fee_sats: 2_100,

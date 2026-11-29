@@ -269,6 +269,30 @@ type MwebUtxoRecord = {
   actions: CoinActions;
 };
 
+/** Live self-spend from `churn_status`, including one whose coin is not unspent. */
+type ChurnStatus = {
+  phase: ChurnPhase;
+  output_id: string;
+  target_depth: number;
+  effective_depth: number;
+  fee_sats: number;
+  from_pegin: boolean;
+  last_other_kernels?: number | null;
+  last_other_outputs?: number | null;
+  last_error?: string | null;
+  cover_hold?: "no-rpc" | "waiting" | null;
+  cover_min: number;
+  spread_send: boolean;
+  last_cover_count?: number | null;
+  last_cover_check_unix?: number | null;
+  last_cover_total?: number | null;
+  last_cover_kernels?: number | null;
+  last_cover_outputs?: number | null;
+  last_cover_error?: string | null;
+  spreading: boolean;
+  actions: ChurnActions;
+};
+
 type ChurnPreview = {
   input_sats: number;
   hop_fee_sats: number;
@@ -6093,6 +6117,8 @@ let churnStartingCoverHold: "no-rpc" | "waiting" = "waiting";
 let churnStartingCoverMin = 2;
 /** Output id of the active self-spend on the last successful coin list. */
 let churnWatchId: string | null = null;
+/** Latest `churn_status`. Kept when the job's coin is not in the unspent list. */
+let churnJob: ChurnStatus | null = null;
 /** Output id to keep marked after that job leaves the active phases. */
 let churnSettledId: string | null = null;
 let churnSettledNeedsScroll = false;
@@ -6635,9 +6661,59 @@ function maybeScrollSettledCoin() {
   churnSettledNeedsScroll = false;
 }
 
+/** An active job whose output is not an unspent coin. The row cannot show it. */
+function unmatchedActiveChurn(): ChurnStatus | null {
+  const job = churnJob;
+  if (!job || !churnPhaseActive(job.phase)) return null;
+  if (mwebUtxoCache.some((coin) => coin.output_id === job.output_id)) return null;
+  return job;
+}
+
+/** Enough of a coin for the self-spend card. The amount is unknown. */
+function coinFromChurnStatus(job: ChurnStatus): MwebUtxoRecord {
+  return {
+    output_id: job.output_id,
+    amount_sats: 0,
+    confirmations: 0,
+    mature: true,
+    from_pegin: job.from_pegin,
+    non_solo_blocks: null,
+    last_other_kernels: job.last_other_kernels ?? null,
+    last_other_outputs: job.last_other_outputs ?? null,
+    hops: [],
+    churn_phase: job.phase,
+    churn_error: job.last_error ?? null,
+    churn_target: job.target_depth,
+    churn_counted: job.effective_depth,
+    churn_fee_sats: job.fee_sats,
+    churn_cover_hold: job.cover_hold ?? null,
+    churn_cover_min: job.cover_min,
+    churn_cover_seen: job.last_cover_count ?? null,
+    churn_cover_checked_at: job.last_cover_check_unix ?? null,
+    churn_cover_total: job.last_cover_total ?? null,
+    churn_cover_kernels: job.last_cover_kernels ?? null,
+    churn_cover_outputs: job.last_cover_outputs ?? null,
+    churn_cover_error: job.last_cover_error ?? null,
+    churn_spreading: job.spreading,
+    churn_actions: job.actions,
+    status: "churning",
+    actions: {
+      spend_to_self: false,
+      split: false,
+      transfer: false,
+      select: false,
+      freeze: false,
+      unfreeze: false,
+      blocked: { kind: "churning" },
+    },
+  };
+}
+
 function renderChurnStatus() {
   const card = el.churnStatus;
-  const coin = activeChurnCoin();
+  const matched = activeChurnCoin();
+  const orphan = matched ? null : unmatchedActiveChurn();
+  const coin = matched ?? (orphan ? coinFromChurnStatus(orphan) : undefined);
   if (!coin) {
     const settled = settledChurnCoin();
     if (settled) {
@@ -6677,9 +6753,13 @@ function renderChurnStatus() {
     pill.textContent = pillInfo.label;
     title.append(pill);
   }
-  const amt = document.createElement("span");
-  amt.textContent = formatAmountPlain(coin.amount_sats);
-  head.append(title, amt);
+  if (matched) {
+    const amt = document.createElement("span");
+    amt.textContent = formatAmountPlain(coin.amount_sats);
+    head.append(title, amt);
+  } else {
+    head.append(title);
+  }
 
   const main = document.createElement("p");
   main.className = "churn-status-main";
@@ -7417,7 +7497,7 @@ function noteChurnFinished() {
   // The stamp is not a real job. Recording it would toast "finished" if the start fails.
   if (churnStartingId) return;
   const activeCoin = activeChurnCoin();
-  const active = !!activeCoin;
+  const active = !!activeCoin || churnPhaseActive(churnJob?.phase);
   if (active && activeCoin) {
     churnWatchId = activeCoin.output_id;
     churnSettledId = null;
@@ -7468,6 +7548,11 @@ async function refreshUtxos() {
     mwebListOk = true;
   } catch {
     mwebUtxoCache = [];
+  }
+  try {
+    churnJob = (await invoke<ChurnStatus | null>("churn_status")) ?? null;
+  } catch {
+    churnJob = null;
   }
   stampChurnStarting();
   if (mwebListOk) noteChurnFinished();

@@ -3802,8 +3802,9 @@ impl WalletApp {
 
     pub fn preview_churn(&self, req: ChurnRequest) -> Result<ChurnPreview, WalletError> {
         self.ensure_unlocked()?;
-        let guard = self.lock_state()?;
-        let state = guard.as_ref().ok_or(WalletError::NotLoaded)?;
+        let mut guard = self.lock_state()?;
+        let state = guard.as_mut().ok_or(WalletError::NotLoaded)?;
+        abandon_unrecoverable_hop(state)?;
         let (info, frozen, job_active, from_pegin) = churn_start_facts(state, &req.output_id)?;
         let hop_fee = self_spend_hop_fee();
         let target = churn::check_start(&churn::StartCheck {
@@ -3837,6 +3838,7 @@ impl WalletApp {
         self.ensure_unlocked()?;
         let mut guard = self.lock_state()?;
         let state = guard.as_mut().ok_or(WalletError::NotLoaded)?;
+        abandon_unrecoverable_hop(state)?;
         let coin = req.output_id.trim();
         let (info, frozen, job_active, from_pegin) = churn_start_facts(state, &req.output_id)
             .inspect_err(|err| {
@@ -7450,6 +7452,99 @@ fn score_saved_window(
     }
 }
 
+fn armed_spent_output_id(state: &WalletState) -> Option<String> {
+    let record = churn::read_armed(&state.data_dir).ok().flatten()?;
+    Some(record.current()?.spent_output_id.clone())
+}
+
+/// The armed hop's input, when that coin is unspent locally or its leaf is still
+/// in the leafset. The caller restores a spent mark after the phase change.
+fn reclaimable_armed_input(state: &WalletState) -> Option<String> {
+    let id = armed_spent_output_id(state)?;
+    let mweb = state.mweb.as_ref()?;
+    if mweb::coin_anchor(mweb, &id).is_some() {
+        return Some(id);
+    }
+    (mweb::output_still_unspent(mweb, &id) == Some(true)).then_some(id)
+}
+
+/// Put a locally spent input back when the chain still has its leaf.
+fn restore_reclaimed_input(state: &mut WalletState, output_id_hex: &str) {
+    let Some(id) = output_id_bytes(output_id_hex) else {
+        return;
+    };
+    let data_dir = state.data_dir.clone();
+    let Some(mweb) = state.mweb.as_mut() else {
+        return;
+    };
+    if mweb.store.db().get(&id).is_some() {
+        return;
+    }
+    if mweb.store.db_mut().restore_spent(&id) {
+        let _ = mweb.persist(&data_dir);
+    }
+}
+
+fn output_id_bytes(hex_id: &str) -> Option<[u8; 32]> {
+    let bytes = hex::decode(hex_id).ok()?;
+    <[u8; 32]>::try_from(bytes.as_slice()).ok()
+}
+
+/// A broadcast past the grace window whose created output is not in the wallet and
+/// whose input cannot be put back. Scoring cannot finish, and restoring the input
+/// would show a coin the chain no longer has.
+fn hop_cannot_be_recovered(state: &WalletState, job: &churn::ChurnJob) -> bool {
+    if !matches!(
+        job.phase(),
+        ChurnPhase::WaitingConfirm | ChurnPhase::PausedUnscored
+    ) {
+        return false;
+    }
+    let Some(broadcast) = job.broadcast_height else {
+        return false;
+    };
+    let tip = state.wallet.latest_checkpoint().height();
+    if !churn::grace_elapsed(broadcast, tip) {
+        return false;
+    }
+    let Some(mweb) = state.mweb.as_ref() else {
+        return false;
+    };
+    if mweb::coin_anchor(mweb, &job.current_output_id).is_some()
+        || mweb::spent_landed_anchor(mweb, &job.current_output_id).is_some()
+    {
+        return false;
+    }
+    if reclaimable_armed_input(state).is_some() {
+        return false;
+    }
+    job.pending_wtxid
+        .as_deref()
+        .and_then(|wtxid| mweb::churn_inputs_still_unspent(mweb, wtxid))
+        != Some(true)
+}
+
+/// Cancel a hop [`hop_cannot_be_recovered`] rejects. The phase changes before the
+/// freeze and the armed file are touched, and the spent input stays spent.
+fn abandon_unrecoverable_hop(state: &mut WalletState) -> Result<(), WalletError> {
+    let Some(mut job) = churn::read_job(&state.data_dir)? else {
+        return Ok(());
+    };
+    if !hop_cannot_be_recovered(state, &job) {
+        return Ok(());
+    }
+    churn::note_unrecoverable(&mut job)?;
+    let shown = job.current_output_id.clone();
+    let origin = job.origin_output_id.clone();
+    churn::write_job(&state.data_dir, &job)?;
+    let _ = mweb_frozen::set_locked(&state.data_dir, &shown, false);
+    if origin != shown {
+        let _ = mweb_frozen::set_locked(&state.data_dir, &origin, false);
+    }
+    let _ = churn::remove_armed(&state.data_dir);
+    Ok(())
+}
+
 /// Find the hop in `(broadcast, tip]`. A leaf index picks the block. Without one,
 /// the stored leafset says whether the spend landed, then the new output is
 /// looked up among leaves created since broadcast.
@@ -7489,22 +7584,50 @@ fn resolve_after_broadcast(
         return ResolvedHop::NotYet;
     }
     let output_id = job.current_output_id.clone();
-    let Some(mweb) = state.mweb.as_ref() else {
-        check.exit = "no-mweb";
-        return ResolvedHop::NotYet;
+    // A created output the 48-hour revert already dropped is not an exit. The spent
+    // record can still show that the hop landed, and the armed input can still show
+    // that it did not.
+    let armed_spent = armed_spent_output_id(state);
+    let (live, spent_landed, inputs_unspent, height_map, addrs) = {
+        let Some(mweb) = state.mweb.as_ref() else {
+            check.exit = "no-mweb";
+            return ResolvedHop::NotYet;
+        };
+        let live = mweb::coin_anchor(mweb, &output_id);
+        let spent_landed = if live.is_none() {
+            mweb::spent_landed_anchor(mweb, &output_id)
+        } else {
+            None
+        };
+        let mut inputs = job
+            .pending_wtxid
+            .as_deref()
+            .and_then(|wtxid| mweb::churn_inputs_still_unspent(mweb, wtxid));
+        if live.is_none() && inputs.is_none() {
+            inputs = armed_spent
+                .as_deref()
+                .and_then(|spent_id| mweb::output_still_unspent(mweb, spent_id));
+        }
+        let height_map = mweb.sync_state.height_map.clone();
+        let addrs = mweb::peers_for_headers(&state.mweb_peers, state.network, mweb.last_good_peer);
+        (live, spent_landed, inputs, height_map, addrs)
     };
-    let Some(anchor) = mweb::coin_anchor(mweb, &output_id) else {
-        check.exit = "coin-not-unspent";
-        return ResolvedHop::NotYet;
-    };
-    check.anchor = Some(anchor);
-    check.inputs_unspent = job
-        .pending_wtxid
-        .as_deref()
-        .and_then(|wtxid| mweb::churn_inputs_still_unspent(mweb, wtxid));
-    let height_map = mweb.sync_state.height_map.clone();
-    let addrs = mweb::peers_for_headers(&state.mweb_peers, state.network, mweb.last_good_peer);
+    check.anchor = live.or(spent_landed);
+    check.inputs_unspent = inputs_unspent;
     check.peers = addrs.len();
+    // Included, but the coin is no longer unspent and has no leaf. Score the block
+    // it was dated in. Do not put the input back.
+    if let Some(height) = spent_landed
+        .filter(|_| live.is_none())
+        .filter(|anchor| anchor.leaf_index.is_none())
+        .and_then(|anchor| anchor.height)
+    {
+        check.exit = "spent-output-dated";
+        return match score_hop_window(state, electrum, Some(broadcast), height, None) {
+            churn::InclusionFind::Found { height, score } => ResolvedHop::Scored { height, score },
+            churn::InclusionFind::NotYet => ResolvedHop::NotYet,
+        };
+    }
     let tip_hash = state.wallet.latest_checkpoint().hash();
 
     let mut reader = HopReader {
@@ -7519,7 +7642,7 @@ fn resolve_after_broadcast(
     };
     let mut new_leaf = None;
     let outcome = 'resolve: {
-        let leaf = if let Some(leaf) = anchor.leaf_index {
+        let leaf = if let Some(leaf) = check.anchor.and_then(|anchor| anchor.leaf_index) {
             leaf
         } else {
             if let Some(verdict) = churn::leafset_verdict(broadcast, tip, check.inputs_unspent) {
@@ -8399,7 +8522,7 @@ fn drive_churn(
             }
             ResolvedHop::NotIncluded => {
                 let phantom = output_id;
-                let restored = job.pending_wtxid.clone().and_then(|wtxid| {
+                let recalled = job.pending_wtxid.clone().and_then(|wtxid| {
                     let mweb = state.mweb.as_mut()?;
                     let restored =
                         mweb::recall_unlanded_spend(&mut mweb.history, mweb.store.db_mut(), &wtxid);
@@ -8408,15 +8531,27 @@ fn drive_churn(
                     }
                     restored
                 });
+                // The 48-hour revert can forget the history row and leave the input
+                // marked spent even though its leaf is still unspent.
+                let restored = match recalled {
+                    Some(id) => Some(id),
+                    None => reclaimable_armed_input(state),
+                };
                 if let Some(restored) = restored {
+                    churn::note_not_included(&mut job, &restored)?;
+                    restore_reclaimed_input(state, &restored);
                     let _ = churn::revert_depth(&state.data_dir, &phantom, &restored);
                     let _ = utxo_labels::move_label(&state.data_dir, &phantom, &restored);
                     let _ = mweb_frozen::set_locked(&state.data_dir, &phantom, false);
                     let _ = mweb_frozen::set_locked(&state.data_dir, &restored, true);
-                    churn::note_not_included(&mut job, &restored)?;
                     churn::write_job(&state.data_dir, &job)?;
                     let _ = churn::remove_armed(&state.data_dir);
+                } else {
+                    abandon_unrecoverable_hop(state)?;
                 }
+            }
+            ResolvedHop::NotYet if hop_cannot_be_recovered(state, &job) => {
+                abandon_unrecoverable_hop(state)?;
             }
             ResolvedHop::NotYet if job.phase() == ChurnPhase::PausedUnscored => {
                 churn::transition(&mut job, churn::ChurnEvent::StillUnscored)?;

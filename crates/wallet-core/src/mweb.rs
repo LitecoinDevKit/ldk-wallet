@@ -5409,6 +5409,45 @@ pub fn coin_anchor(runtime: &MwebRuntime, output_id_hex: &str) -> Option<CoinAnc
     })
 }
 
+/// Height or leaf of a spent output. `None` when the coin is still unspent, absent, or
+/// has neither, so a local output that was only marked spent is not treated as included.
+pub fn spent_landed_anchor(runtime: &MwebRuntime, output_id_hex: &str) -> Option<CoinAnchor> {
+    let id = decode_output_id(output_id_hex)?;
+    let coin = runtime.store.db().get_spent(&id)?;
+    if coin.block_height.is_none() && coin.leaf_index.is_none() {
+        return None;
+    }
+    Some(CoinAnchor {
+        height: coin.block_height,
+        leaf_index: coin.leaf_index,
+    })
+}
+
+/// Whether `output_id_hex` is still unspent on chain.
+///
+/// `Some(true)` when its leaf is still in the leafset, or it is unspent locally and has
+/// no leaf to ask. A local spent mark does not count once the leafset still has the
+/// leaf: the spend has not been included. `Some(false)` when its leaf has left the
+/// leafset. `None` when the coin or the leafset cannot answer.
+pub fn output_still_unspent(runtime: &MwebRuntime, output_id_hex: &str) -> Option<bool> {
+    let id = decode_output_id(output_id_hex)?;
+    let db = runtime.store.db();
+    let live = db.get(&id);
+    let coin = live.or_else(|| db.get_spent(&id))?;
+    match coin.leaf_index {
+        None => live.is_some().then_some(true),
+        Some(leaf) => {
+            if runtime.sync_state.leafset.is_empty() {
+                return None;
+            }
+            if !leafset_has_leaf(&runtime.sync_state.leafset, leaf) {
+                return Some(false);
+            }
+            Some(true)
+        }
+    }
+}
+
 /// Replace the height stamped at detection time with the block that contains the coin.
 pub fn set_coin_block_height(runtime: &mut MwebRuntime, output_id_hex: &str, height: u32) -> bool {
     let Some(id) = decode_output_id(output_id_hex) else {

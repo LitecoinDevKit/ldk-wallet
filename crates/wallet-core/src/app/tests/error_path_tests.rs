@@ -1092,6 +1092,202 @@ fn churn_unread_headers_and_not_included_grace_transitions() {
     assert!(churn::read_armed(&account_dir(&app)).unwrap().is_none());
 }
 
+fn output_id_bytes(hex_id: &str) -> [u8; 32] {
+    hex::decode(hex_id)
+        .unwrap()
+        .try_into()
+        .expect("32-byte output id")
+}
+
+/// The created output has left the unspent set and the history row is gone, which is what the
+/// 48-hour revert does. The input is unspent again, so the job has to follow it.
+#[test]
+fn missing_created_output_with_restored_input_is_not_included() {
+    crate::discovery::go_offline_for_test();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, ids) = app_with_private_coins(dir.path(), &[3_000_000]);
+    clear_planted_job(&app);
+    app.start_churn(churn_req(&ids[0], 1, 1)).unwrap();
+    let phantom = {
+        let mut guard = app.lock_state().unwrap();
+        let state = guard.as_mut().unwrap();
+        raise_tip(state, 20);
+        state.mweb.as_mut().unwrap().sync_state.leafset = vec![0x80];
+        let mut job = churn::read_job(&state.data_dir).unwrap().unwrap();
+        let wtxid = churn::read_armed(&state.data_dir).unwrap().unwrap().hops[0]
+            .wtxid
+            .clone();
+        let created = job.current_output_id.clone();
+        let mweb = state.mweb.as_mut().unwrap();
+        assert!(mweb.store.db_mut().mark_spent(&output_id_bytes(&created)));
+        assert!(mweb.store.db_mut().restore_spent(&output_id_bytes(&ids[0])));
+        mweb.history.forget_ids(std::slice::from_ref(&wtxid));
+        job.set_phase_for_test(ChurnPhase::WaitingConfirm);
+        job.broadcast_height = Some(0);
+        job.pending_wtxid = Some(wtxid);
+        churn::write_job(&state.data_dir, &job).unwrap();
+        created
+    };
+    {
+        let mut guard = app.lock_state().unwrap();
+        drive_churn(guard.as_mut().unwrap(), None).unwrap();
+    }
+    let status = app.churn_status().unwrap().unwrap();
+    assert_eq!(status.phase, ChurnPhase::WaitingToBroadcast);
+    assert_eq!(status.output_id, ids[0]);
+    assert!(status.actions.retry);
+    assert_eq!(private_row(&app, &ids[0]).status, CoinStatus::Churning);
+    let job = churn::read_job(&account_dir(&app)).unwrap().unwrap();
+    assert!(job.needs_resign);
+    assert!(churn::read_armed(&account_dir(&app)).unwrap().is_none());
+    let frozen = mweb_frozen::read_ids(&account_dir(&app)).unwrap();
+    assert!(frozen.ids.contains(&ids[0]));
+    assert!(!frozen.ids.contains(&phantom));
+}
+
+/// History is gone and the input is still marked spent, but its leaf is in the leafset.
+/// The spend did not land, so the job has to put that coin back.
+#[test]
+fn spent_input_still_in_the_leafset_is_not_included() {
+    crate::discovery::go_offline_for_test();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, ids) = app_with_private_coins(dir.path(), &[3_000_000]);
+    clear_planted_job(&app);
+    app.start_churn(churn_req(&ids[0], 1, 1)).unwrap();
+    {
+        let mut guard = app.lock_state().unwrap();
+        let state = guard.as_mut().unwrap();
+        raise_tip(state, 20);
+        state.mweb.as_mut().unwrap().sync_state.leafset = vec![0x80];
+        let mut job = churn::read_job(&state.data_dir).unwrap().unwrap();
+        let wtxid = churn::read_armed(&state.data_dir).unwrap().unwrap().hops[0]
+            .wtxid
+            .clone();
+        let created = output_id_bytes(&job.current_output_id);
+        let mweb = state.mweb.as_mut().unwrap();
+        assert!(mweb.store.db_mut().mark_spent(&created));
+        mweb.history.forget_ids(std::slice::from_ref(&wtxid));
+        job.set_phase_for_test(ChurnPhase::WaitingConfirm);
+        job.broadcast_height = Some(0);
+        job.pending_wtxid = Some(wtxid);
+        churn::write_job(&state.data_dir, &job).unwrap();
+        drive_churn(state, None).unwrap();
+    }
+    let status = app.churn_status().unwrap().unwrap();
+    assert_eq!(status.phase, ChurnPhase::WaitingToBroadcast);
+    assert_eq!(status.output_id, ids[0]);
+    assert_eq!(private_row(&app, &ids[0]).status, CoinStatus::Churning);
+    assert!(churn::read_armed(&account_dir(&app)).unwrap().is_none());
+}
+
+/// The created output is gone and the spent input's leaf cannot be shown to still be
+/// unspent. Past the grace window the job has to get out of the way, without putting
+/// that input back.
+#[test]
+fn missing_coins_past_grace_drop_the_self_spend() {
+    crate::discovery::go_offline_for_test();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, ids) = app_with_private_coins(dir.path(), &[3_000_000, 4_000_000]);
+    clear_planted_job(&app);
+    app.start_churn(churn_req(&ids[0], 1, 1)).unwrap();
+    {
+        let mut guard = app.lock_state().unwrap();
+        let state = guard.as_mut().unwrap();
+        raise_tip(state, 20);
+        state.mweb.as_mut().unwrap().sync_state.leafset.clear();
+        let mut job = churn::read_job(&state.data_dir).unwrap().unwrap();
+        let wtxid = churn::read_armed(&state.data_dir).unwrap().unwrap().hops[0]
+            .wtxid
+            .clone();
+        let created = output_id_bytes(&job.current_output_id);
+        let mweb = state.mweb.as_mut().unwrap();
+        assert!(mweb.store.db_mut().mark_spent(&created));
+        mweb.history.forget_ids(std::slice::from_ref(&wtxid));
+        job.set_phase_for_test(ChurnPhase::WaitingConfirm);
+        job.broadcast_height = Some(0);
+        job.pending_wtxid = Some(wtxid);
+        churn::write_job(&state.data_dir, &job).unwrap();
+        drive_churn(state, None).unwrap();
+    }
+    let status = app.churn_status().unwrap().unwrap();
+    assert_eq!(status.phase, ChurnPhase::Cancelled);
+    assert!(!unspent_ids(&app).contains(&ids[0]));
+    assert!(unspent_ids(&app).contains(&ids[1]));
+    assert!(churn::read_armed(&account_dir(&app)).unwrap().is_none());
+    app.preview_churn(churn_req(&ids[1], 1, 1)).unwrap();
+}
+
+/// Inside the grace window a missing coin is not a reason to drop the broadcast.
+#[test]
+fn missing_coins_inside_grace_stay_waiting() {
+    crate::discovery::go_offline_for_test();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, ids) = app_with_private_coins(dir.path(), &[3_000_000, 4_000_000]);
+    clear_planted_job(&app);
+    app.start_churn(churn_req(&ids[0], 1, 1)).unwrap();
+    {
+        let mut guard = app.lock_state().unwrap();
+        let state = guard.as_mut().unwrap();
+        raise_tip(state, 20);
+        state.mweb.as_mut().unwrap().sync_state.leafset.clear();
+        let mut job = churn::read_job(&state.data_dir).unwrap().unwrap();
+        let wtxid = churn::read_armed(&state.data_dir).unwrap().unwrap().hops[0]
+            .wtxid
+            .clone();
+        let created = output_id_bytes(&job.current_output_id);
+        let mweb = state.mweb.as_mut().unwrap();
+        assert!(mweb.store.db_mut().mark_spent(&created));
+        mweb.history.forget_ids(std::slice::from_ref(&wtxid));
+        job.set_phase_for_test(ChurnPhase::WaitingConfirm);
+        job.broadcast_height = Some(16);
+        job.pending_wtxid = Some(wtxid);
+        churn::write_job(&state.data_dir, &job).unwrap();
+        drive_churn(state, None).unwrap();
+    }
+    let status = app.churn_status().unwrap().unwrap();
+    assert_eq!(status.phase, ChurnPhase::WaitingConfirm);
+    let err = app
+        .preview_churn(churn_req(&ids[1], 1, 1))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already in progress"), "{err}");
+}
+
+/// A created output that already has a leaf landed. A missing unspent row must not put the
+/// input back.
+#[test]
+fn spent_created_output_with_a_leaf_stays_waiting() {
+    crate::discovery::go_offline_for_test();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, ids) = app_with_private_coins(dir.path(), &[3_000_000]);
+    clear_planted_job(&app);
+    app.start_churn(churn_req(&ids[0], 1, 1)).unwrap();
+    {
+        let mut guard = app.lock_state().unwrap();
+        let state = guard.as_mut().unwrap();
+        raise_tip(state, 20);
+        // Leaf 0, the spent input, is absent. Leaf 8 keeps the set non-empty.
+        state.mweb.as_mut().unwrap().sync_state.leafset = vec![0x00, 0x80];
+        let mut job = churn::read_job(&state.data_dir).unwrap().unwrap();
+        let wtxid = churn::read_armed(&state.data_dir).unwrap().unwrap().hops[0]
+            .wtxid
+            .clone();
+        let created = output_id_bytes(&job.current_output_id);
+        let mweb = state.mweb.as_mut().unwrap();
+        assert!(mweb.store.db_mut().set_leaf_index(&created, 4));
+        assert!(mweb.store.db_mut().mark_spent(&created));
+        job.set_phase_for_test(ChurnPhase::WaitingConfirm);
+        job.broadcast_height = Some(0);
+        job.pending_wtxid = Some(wtxid);
+        churn::write_job(&state.data_dir, &job).unwrap();
+        drive_churn(state, None).unwrap();
+    }
+    let status = app.churn_status().unwrap().unwrap();
+    assert_eq!(status.phase, ChurnPhase::WaitingConfirm);
+    assert!(churn::read_armed(&account_dir(&app)).unwrap().is_some());
+    assert!(!unspent_ids(&app).contains(&ids[0]));
+}
+
 fn raise_tip(state: &mut WalletState, height: u32) {
     use bdk_wallet::bitcoin::hashes::Hash;
     use bdk_wallet::bitcoin::BlockHash;

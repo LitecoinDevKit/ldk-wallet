@@ -504,6 +504,8 @@ pub enum ChurnEvent<'a> {
     ForeignSpend,
     /// The prepared chain is used up before the target count.
     Finished,
+    /// The broadcast is past the grace window and neither coin is left to score or resend.
+    Unrecoverable,
 }
 
 /// The table key for a [`ChurnEvent`]. A mixed score splits on whether it reaches the target.
@@ -524,11 +526,12 @@ pub enum ChurnEventKind {
     Expired,
     ForeignSpend,
     Finished,
+    Unrecoverable,
 }
 
 impl ChurnEventKind {
     #[cfg(test)]
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::Signed,
         Self::ArmedNext,
         Self::Broadcast,
@@ -544,6 +547,7 @@ impl ChurnEventKind {
         Self::Expired,
         Self::ForeignSpend,
         Self::Finished,
+        Self::Unrecoverable,
     ];
 }
 
@@ -570,6 +574,7 @@ impl ChurnEvent<'_> {
             Self::Expired => ChurnEventKind::Expired,
             Self::ForeignSpend => ChurnEventKind::ForeignSpend,
             Self::Finished => ChurnEventKind::Finished,
+            Self::Unrecoverable => ChurnEventKind::Unrecoverable,
         }
     }
 }
@@ -610,6 +615,8 @@ pub const TRANSITIONS: &[(ChurnPhase, ChurnEventKind, ChurnPhase)] = {
         (WaitingForCover, E::Expired, WaitingForCover),
         (WaitingForCover, E::ForeignSpend, WaitingForCover),
         (WaitingForCover, E::Finished, Done),
+        (WaitingConfirm, E::Unrecoverable, Cancelled),
+        (PausedUnscored, E::Unrecoverable, Cancelled),
     ]
 };
 
@@ -634,6 +641,7 @@ fn rejection(from: ChurnPhase, kind: ChurnEventKind) -> WalletError {
             "This self-spend is already on the network. Wait for the next block."
         }
         E::Cancel => "There is no self-spend to cancel.",
+        E::Unrecoverable => "This self-spend is not waiting on a block.",
         _ => "This self-spend cannot change from its current state.",
     };
     WalletError::BuildTx(message.into())
@@ -764,6 +772,13 @@ pub fn transition(job: &mut ChurnJob, event: ChurnEvent<'_>) -> Result<(), Walle
             job.cover_hold = None;
             job.needs_resign = false;
             "prepared chain finished".into()
+        }
+        ChurnEvent::Unrecoverable => {
+            job.needs_resign = false;
+            job.pending_wtxid = None;
+            job.broadcast_height = None;
+            job.header_cache.clear();
+            "broadcast left no coin to score or resend".into()
         }
     };
     job.phase = to;
@@ -1028,6 +1043,11 @@ pub fn undated_hop(
 /// A saved error keeps [`ready_to_broadcast`] false until the user retries.
 pub fn note_not_included(job: &mut ChurnJob, restored_output_id: &str) -> Result<(), WalletError> {
     transition(job, ChurnEvent::NotIncluded { restored_output_id })
+}
+
+/// Drop a broadcast whose coins are gone. Does not point the job at a coin.
+pub fn note_unrecoverable(job: &mut ChurnJob) -> Result<(), WalletError> {
+    transition(job, ChurnEvent::Unrecoverable)
 }
 
 pub fn note_broadcast_error(job: &mut ChurnJob, error: String) -> Result<(), WalletError> {
@@ -1522,6 +1542,7 @@ mod tests {
             E::Expired => ChurnEvent::Expired,
             E::ForeignSpend => ChurnEvent::ForeignSpend,
             E::Finished => ChurnEvent::Finished,
+            E::Unrecoverable => ChurnEvent::Unrecoverable,
         }
     }
 

@@ -59,8 +59,9 @@ stateDiagram-v2
     WaitingToBroadcast --> Cancelled: Cancel
     WaitingForCover --> Cancelled: Cancel
     PausedSolo --> Cancelled: Cancel
-    PausedUnscored --> Cancelled: Cancel
+    PausedUnscored --> Cancelled: Cancel, Unrecoverable
     WaitingForCover --> Done: Finished
+    WaitingConfirm --> Cancelled: Unrecoverable
     Done --> [*]
     Cancelled --> [*]
 ```
